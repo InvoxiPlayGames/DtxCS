@@ -69,8 +69,23 @@ namespace DtxCS
       in_symbol,
       in_comment,
       in_directive,
-      in_constant
+      in_constant,
+      in_block_comment
     }
+
+    static readonly System.Text.RegularExpressions.Regex IntToken =
+      new System.Text.RegularExpressions.Regex(@"^[-+]?[0-9]+$");
+    static readonly System.Text.RegularExpressions.Regex HexToken =
+      new System.Text.RegularExpressions.Regex(@"^0x[0-9A-Fa-f]+$");
+    static readonly System.Text.RegularExpressions.Regex FloatToken =
+      new System.Text.RegularExpressions.Regex(@"^[-+]?[0-9]*\.[0-9]*([eE][-+]?[0-9]+)?$");
+
+    /// <summary>
+    /// True if the game's lexer reads this bare token as an int, hex int or float rather than
+    /// a symbol. Note "1e5" is a symbol to the game (a float needs a decimal point) and "." is a float.
+    /// </summary>
+    public static bool LooksLikeNumber(string s) =>
+      IntToken.IsMatch(s) || HexToken.IsMatch(s) || FloatToken.IsMatch(s);
 
     // Helper function for parsing #define directives.
     private static int ParseDefine(string data, DataArray root)
@@ -114,7 +129,6 @@ namespace DtxCS
       string tmp_literal = "";
       string tmp_directive = "";
       string tmp_constant = "";
-      bool escaping = false;
       int line = 1;
       for (int i = 0; i < data.Length; i++)
       {
@@ -136,6 +150,14 @@ namespace DtxCS
               case ';':
                 tmp_literal = "";
                 state = ParseState.in_comment;
+                break;
+              case '/' when i + 1 < data.Length && data[i + 1] == '/':
+                tmp_literal = "";
+                state = ParseState.in_comment;
+                break;
+              case '/' when i + 1 < data.Length && data[i + 1] == '*':
+                i++;
+                state = ParseState.in_block_comment;
                 break;
               case ' ':
               case '\r':
@@ -251,25 +273,15 @@ namespace DtxCS
           case ParseState.in_string:
             switch (data[i])
             {
-              case '\\':
-                escaping = true;
-                break;
-              case 'n':
-                if (escaping)
-                {
-                  tmp_literal += "\n";
-                  escaping = false;
-                  break;
-                }
-                goto default;
+              case '\\' when i + 1 < data.Length && data[i + 1] == '"':
+                // \" is not valid for the game (its lexer ends the string there), but older
+                // DtxCS builds wrote it, so read it back as a quote for compatibility.
+                tmp_literal += '"';
+                i++;
+                continue;
               case '"':
-                if (escaping)
-                {
-                  tmp_literal += data[i];
-                  escaping = false;
-                  break;
-                }
-                current.AddNode(new DataAtom(tmp_literal));
+                // \q, \n and \t are expanded here exactly like the game does.
+                current.AddNode(new DataAtom(DataAtom.UnescapeString(tmp_literal)));
                 state = ParseState.whitespace;
                 break;
               default:
@@ -342,21 +354,36 @@ namespace DtxCS
                 continue;
             }
             break;
+          case ParseState.in_block_comment:
+            if (data[i] == '*' && i + 1 < data.Length && data[i + 1] == '/')
+            {
+              i++;
+              state = ParseState.whitespace;
+            }
+            break;
         }
       }
     }
 
     private static void AddLiteral(DataArray current, string tmp_literal)
     {
-      int tmp_int;
-      float tmp_float;
-      if (int.TryParse(tmp_literal, NumberStyles.Integer, NumberFormatInfo.InvariantInfo, out tmp_int))
+      // Same token rules as the game's lexer (see LooksLikeNumber).
+      if (IntToken.IsMatch(tmp_literal))
       {
-        current.AddNode(new DataAtom(tmp_int));
+        long v = long.Parse(tmp_literal, NumberStyles.AllowLeadingSign, NumberFormatInfo.InvariantInfo);
+        current.AddNode(new DataAtom(unchecked((int)v)));
       }
-      else if (float.TryParse(tmp_literal, NumberStyles.Float, NumberFormatInfo.InvariantInfo, out tmp_float))
+      else if (HexToken.IsMatch(tmp_literal))
       {
-        current.AddNode(new DataAtom(tmp_float));
+        current.AddNode(new DataAtom(unchecked((int)uint.Parse(tmp_literal.Substring(2), NumberStyles.HexNumber, NumberFormatInfo.InvariantInfo))));
+      }
+      else if (FloatToken.IsMatch(tmp_literal))
+      {
+        current.AddNode(new DataAtom(DataAtom.ParseFloat(tmp_literal)));
+      }
+      else if (tmp_literal == DataInvalid.Keyword)
+      {
+        current.AddNode(new DataInvalid());
       }
       else if (tmp_literal[0] == '$')
       {
@@ -490,6 +517,18 @@ namespace DtxCS
       return length;
     }
 
+    /// <summary>
+    /// Number of nodes an array occupies in a DTB. A #define is stored as two nodes (the
+    /// directive and its definition array), so nested defines must be counted twice too.
+    /// </summary>
+    static int DtbNodeCount(DataArray arr)
+    {
+      int num = arr.Count;
+      foreach (var c in arr.Children)
+        if (c is DataDefine) num++;
+      return num;
+    }
+
     static int write_children(DataArray dta, System.IO.Stream dtb, int numChildren, int version = 1)
     {
       int rootnodesToAdd = 0;
@@ -518,18 +557,18 @@ namespace DtxCS
             if (version == 2)
             {
               dtb.WriteInt32LE(0); //unknown
-              dtb.WriteInt32LE(((DataArray)dta.Children[i]).Count); //rootNodes
+              dtb.WriteInt32LE(DtbNodeCount((DataArray)dta.Children[i])); //rootNodes
               dtb.WriteInt16LE(0); //unknown
             }
             else if (version == 3)
             {
               dtb.WriteInt32LE(1); //unknown
-              dtb.WriteInt16LE((short)((DataArray)dta.Children[i]).Count); //rootNodes
+              dtb.WriteInt16LE((short)DtbNodeCount((DataArray)dta.Children[i])); //rootNodes
               dtb.WriteInt16LE(1); //unknown
             }
             else if (version == 1)
             {
-              dtb.WriteInt16LE((short)((DataArray)dta.Children[i]).Count); //rootNodes
+              dtb.WriteInt16LE((short)DtbNodeCount((DataArray)dta.Children[i])); //rootNodes
               dtb.WriteInt32LE(1); //unknown
             }
             write_children((DataArray)(dta.Children[i]), dtb, ((DataArray)dta.Children[i]).Count, version);
@@ -619,7 +658,9 @@ namespace DtxCS
             ret.AddNode(new DataAtom(s.ReadLengthUTF8()));
             break;
           case DataType.EMPTY:
+            // kDataInvalid: keep it, it is a real argument slot.
             s.Position += 4;
+            ret.AddNode(new DataInvalid());
             break;
           case DataType.DEFINE:
             var constant = s.ReadLengthUTF8();
