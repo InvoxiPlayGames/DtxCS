@@ -22,7 +22,7 @@
     /// </summary>
     SYMBOL = 0x05,
     /// <summary>
-    /// '()
+    /// kDataInvalid ("no value" marker, written as kDataInvalid in DTA text)
     /// </summary>
     EMPTY = 0x06,
     /// <summary>
